@@ -44,9 +44,14 @@ function keyMatches(given: string, expected: string): boolean {
 export async function POST(req: NextRequest) {
   const expectedKey = process.env.DEVICE_API_KEY;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!expectedKey || !serviceKey) {
+  const missing = [
+    !expectedKey && "DEVICE_API_KEY",
+    !serviceKey && "SUPABASE_SERVICE_ROLE_KEY",
+    !process.env.NEXT_PUBLIC_SUPABASE_URL && "NEXT_PUBLIC_SUPABASE_URL",
+  ].filter(Boolean);
+  if (!expectedKey || !serviceKey || missing.length) {
     return NextResponse.json(
-      { ok: false, error: "server missing DEVICE_API_KEY or SUPABASE_SERVICE_ROLE_KEY" },
+      { ok: false, error: `server missing environment variable(s): ${missing.join(", ")}` },
       { status: 500 }
     );
   }
