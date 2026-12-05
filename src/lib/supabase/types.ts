@@ -412,6 +412,21 @@ export interface Database {
         };
         Relationships: [];
       };
+      device_status: {
+        Row: {
+          id: string;
+          last_seen: string;
+        };
+        Insert: {
+          id: string;
+          last_seen?: string;
+        };
+        Update: {
+          id?: string;
+          last_seen?: string;
+        };
+        Relationships: [];
+      };
     };
     Views: {
       [_ in never]: never;

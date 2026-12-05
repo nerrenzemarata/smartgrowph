@@ -24,6 +24,7 @@ import type { ActuatorType, Database } from "@/lib/supabase/types";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+const DEVICE_ID = "ESP32-01";
 const ACTUATOR_IDS = ["FAN-01", "FOG-01", "SPR-01"] as const;
 const SENSOR = { id: "DHT22-01", name: "DHT22 Climate Sensor", zone: "Fruiting Bay" };
 const MAX_READINGS = 200;
@@ -73,6 +74,13 @@ export async function POST(req: NextRequest) {
     auth: { persistSession: false, autoRefreshToken: false },
   });
   const nowMs = Date.now();
+
+  // 0. Heartbeat: the dashboard treats the board as live while this is fresh.
+  //    Non-fatal: a missing table must not stop readings from being saved.
+  const { error: hbErr } = await db
+    .from("device_status")
+    .upsert({ id: DEVICE_ID, last_seen: new Date(nowMs).toISOString() });
+  if (hbErr) console.error("device_status heartbeat failed:", hbErr.message);
 
   // 1. Sensor readings (the DHT22 has no soil/CO2/light sensor: stored as 0)
   const readings = (Array.isArray(body.readings) ? body.readings : []) as Reading[];

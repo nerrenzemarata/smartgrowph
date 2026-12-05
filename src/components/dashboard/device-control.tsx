@@ -25,6 +25,21 @@ const DEFAULT_DEVICES = [
   { id: "EXH-01", name: "Exhaust Vent", type: "fan" as const, zone: "Fruiting Bay", wattBase: 15 },
 ];
 
+// The ESP32 checks in every ~15 s (30 s after a failed try), so a minute
+// without a heartbeat means the board is off or has lost its 4G connection.
+const DEVICE_ID = "ESP32-01";
+const LIVE_WINDOW_MS = 60_000;
+
+function formatAgo(ms: number) {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h} h ago`;
+  return `${Math.round(h / 24)} days ago`;
+}
+
 function getDeviceIcon(type: string) {
   switch (type) {
     case "fan":
@@ -81,6 +96,35 @@ export function DeviceControl() {
     refetchInterval: 5000,
   });
 
+  // 1b. ESP32 heartbeat (stamped by /api/device on every check-in)
+  const { data: lastSeen = null } = useQuery({
+    queryKey: ["esp32-heartbeat"],
+    queryFn: async () => {
+      const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+      const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+      if (!supabaseUrl || !supabaseKey) return null;
+      const supabase = createBrowserClient<Database>(supabaseUrl, supabaseKey);
+      const { data } = await supabase
+        .from("device_status")
+        .select("last_seen")
+        .eq("id", DEVICE_ID)
+        .maybeSingle();
+      return data?.last_seen ?? null;
+    },
+    refetchInterval: 10000,
+  });
+
+  // Re-evaluate "live" every few seconds even when no new data arrives.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 5000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const lastSeenMs = lastSeen ? new Date(lastSeen).getTime() : null;
+  const isLive = lastSeenMs !== null && now - lastSeenMs < LIVE_WINDOW_MS;
+  const canToggle = canControlDevices && isLive;
+
   // 2. Realtime Subscription on actuators table
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -101,6 +145,13 @@ export function DeviceControl() {
           queryClient.invalidateQueries({ queryKey: ["dashboard-overview-metrics"] });
         }
       )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "device_status" },
+        () => {
+          queryClient.invalidateQueries({ queryKey: ["esp32-heartbeat"] });
+        }
+      )
       .subscribe();
 
     return () => {
@@ -113,6 +164,15 @@ export function DeviceControl() {
     if (!canControlDevices) {
       toast.error("Permission Denied", {
         description: `Your account role is '${role.toUpperCase()}'. Manual actuator overrides require Operator, Technician, or Admin privileges.`,
+      });
+      return;
+    }
+
+    if (!isLive) {
+      toast.error("ESP32 Offline", {
+        description: lastSeenMs
+          ? `The controller was last seen ${formatAgo(Date.now() - lastSeenMs)}. Relays can be switched once it is back online.`
+          : "The controller has not connected yet. Relays can be switched once it is online.",
       });
       return;
     }
@@ -163,12 +223,12 @@ export function DeviceControl() {
       queryClient.invalidateQueries({ queryKey: ["dashboard-overview-metrics"] });
 
       if (nextState) {
-        toast.success(`${name} Activated`, {
-          description: `Relay energized in ${zone}. Command logged in database.`,
+        toast.success(`${name} turning ON`, {
+          description: `Sent to the ESP32 in ${zone}. The relay switches at its next check-in (within ~15 s).`,
         });
       } else {
-        toast.info(`${name} Deactivated`, {
-          description: `Relay de-energized. Returned to standby mode.`,
+        toast.info(`${name} turning OFF`, {
+          description: `Sent to the ESP32. The relay switches at its next check-in (within ~15 s).`,
         });
       }
     } catch {
@@ -186,15 +246,41 @@ export function DeviceControl() {
             IoT Device Control
           </CardTitle>
           <CardDescription className="text-[11px] font-medium text-muted-foreground/60">
-            Manual override for actuators connected to the database.
+            {isLive
+              ? "Switch the fan, fogger and sprinkler on the ESP32."
+              : "Controls unlock when the ESP32 is online."}
           </CardDescription>
         </div>
-        {isViewer && (
-          <Badge variant="outline" className="text-[10px] font-mono border-amber-500/30 text-amber-400 gap-1 bg-amber-500/10">
-            <Lock className="size-3" />
-            View-Only
+        <div className="flex flex-col items-end gap-1">
+          <Badge
+            variant="outline"
+            className={cn(
+              "text-[10px] font-mono gap-1.5",
+              isLive
+                ? "border-emerald-500/30 text-emerald-400 bg-emerald-500/10"
+                : "border-border text-muted-foreground bg-muted/40"
+            )}
+            title={lastSeen ? `Last check-in: ${new Date(lastSeen).toLocaleString()}` : "No check-in yet"}
+          >
+            <span
+              className={cn(
+                "size-1.5 rounded-full",
+                isLive ? "bg-emerald-400 animate-pulse" : "bg-muted-foreground/60"
+              )}
+            />
+            {isLive
+              ? "ESP32 Live"
+              : lastSeenMs
+                ? `Offline · ${formatAgo(now - lastSeenMs)}`
+                : "ESP32 Offline"}
           </Badge>
-        )}
+          {isViewer && (
+            <Badge variant="outline" className="text-[10px] font-mono border-amber-500/30 text-amber-400 gap-1 bg-amber-500/10">
+              <Lock className="size-3" />
+              View-Only
+            </Badge>
+          )}
+        </div>
       </CardHeader>
       <CardContent className="flex-1 flex flex-col justify-center gap-3">
         {isLoading && actuators.length === 0 ? (
@@ -250,7 +336,7 @@ export function DeviceControl() {
                 </div>
                 <Switch
                   checked={device.is_active}
-                  disabled={!canControlDevices || isToggling}
+                  disabled={!canToggle || isToggling}
                   onCheckedChange={() =>
                     toggleDevice(
                       device.id,
@@ -261,7 +347,7 @@ export function DeviceControl() {
                       device.is_active
                     )
                   }
-                  className={!canControlDevices ? "cursor-not-allowed opacity-60" : "cursor-pointer"}
+                  className={!canToggle ? "cursor-not-allowed opacity-60" : "cursor-pointer"}
                 />
               </div>
             );
