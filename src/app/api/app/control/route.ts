@@ -1,19 +1,20 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
-import { createClient } from "@supabase/supabase-js";
-import type { ActuatorType, Database } from "@/lib/supabase/types";
+import type { ActuatorType } from "@/lib/supabase/types";
+import { APP_CORS, appUserFromRequest, canControlDevices, serviceDb } from "@/lib/app-token";
 
 // Remote control from the SmartGrow mobile app (mobile/).
 //
 //   POST /api/app/control
-//   x-app-pin: <APP_CONTROL_PIN>
+//   Authorization: Bearer <app token from /app-link>
 //   { "id": "FAN-01", "on": true }      switch one relay
 //   { "auto_mode": false }              turn the dashboard's Auto Mode on/off
 //
 // The change is written to Supabase like a dashboard toggle; the ESP32 picks it
-// up at its next 4G check-in (within ~15 s). The app can't use the website's
-// Google sign-in (Google blocks it inside apps), so it proves itself with a PIN
-// that only the server knows.
+// up at its next 4G check-in (within ~15 s). The app signs in through the
+// website (see src/lib/app-token.ts), and the user's role is checked here the
+// same way the dashboard checks it: admin, operator and technician may switch
+// devices, viewers may not.
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,45 +23,27 @@ const ACTUATOR_IDS = new Set(["FAN-01", "FOG-01", "SPR-01"]);
 const DEVICE_ID = "ESP32-01";   // device_status row stamped by /api/device
 const LIVE_WINDOW_MS = 60_000;  // same as the dashboard's LIVE_WINDOW_MS
 
-// The app runs on http://localhost inside the phone, so the browser asks first (CORS).
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers": "content-type, x-app-pin",
-};
-
 function reply(body: object, status = 200) {
-  return NextResponse.json(body, { status, headers: CORS });
-}
-
-function pinMatches(given: string, expected: string): boolean {
-  const a = Buffer.from(given);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
+  return NextResponse.json(body, { status, headers: APP_CORS });
 }
 
 export function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: CORS });
+  return new NextResponse(null, { status: 204, headers: APP_CORS });
 }
 
 export async function POST(req: NextRequest) {
-  const expectedPin = process.env.APP_CONTROL_PIN;
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  if (!expectedPin || !serviceKey || !supabaseUrl) {
-    const missing = [
-      !expectedPin && "APP_CONTROL_PIN",
-      !serviceKey && "SUPABASE_SERVICE_ROLE_KEY",
-      !supabaseUrl && "NEXT_PUBLIC_SUPABASE_URL",
-    ].filter(Boolean);
-    return reply({ ok: false, error: `server missing environment variable(s): ${missing.join(", ")}` }, 500);
+  const db = serviceDb();
+  if (!db) {
+    return reply({ ok: false, error: "server missing SUPABASE_SERVICE_ROLE_KEY or NEXT_PUBLIC_SUPABASE_URL" }, 500);
   }
 
-  const pin = (req.headers.get("x-app-pin") ?? "").trim();
-  if (!pin || !pinMatches(pin, expectedPin)) {
-    // Slow down PIN guessing.
-    await new Promise((r) => setTimeout(r, 1000));
-    return reply({ ok: false, error: "wrong PIN" }, 401);
+  const user = await appUserFromRequest(req);
+  if (!user) return reply({ ok: false, error: "signed out: sign in again in the app" }, 401);
+  if (!canControlDevices(user)) {
+    return reply(
+      { ok: false, error: `your role is ${user.role.toUpperCase()}: only Admin, Operator or Technician can control devices` },
+      403
+    );
   }
 
   let body: { id?: unknown; on?: unknown; auto_mode?: unknown };
@@ -70,9 +53,6 @@ export async function POST(req: NextRequest) {
     return reply({ ok: false, error: "body is not JSON" }, 400);
   }
 
-  const db = createClient<Database>(supabaseUrl, serviceKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
   const nowIso = new Date().toISOString();
 
   // Auto Mode switch
@@ -123,7 +103,7 @@ export async function POST(req: NextRequest) {
     zone: row.zone,
     action: on ? "activated" : "deactivated",
     trigger: "manual",
-    reason: "Manual toggle from the SmartGrow mobile app",
+    reason: `Manual toggle from the SmartGrow mobile app by ${user.role.toUpperCase()} user ${user.name}`.slice(0, 200),
     power_consumption: row.watt_base,
   });
 
